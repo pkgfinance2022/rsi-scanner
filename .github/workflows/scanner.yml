@@ -32,7 +32,14 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt
+      - name: Install packages (retries a brief download problem)
+        run: |
+          for i in 1 2 3; do
+            pip install --retries 5 --timeout 60 -r requirements.txt && exit 0
+            echo "pip install failed (attempt $i of 3)"
+            sleep $((i * 20))
+          done
+          exit 1
       - name: Restore sent-alerts state
         uses: actions/cache@v4
         with:
