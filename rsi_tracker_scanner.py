@@ -130,7 +130,7 @@ C_NAMES = ["NIFTY50", "BANKNIFTY", "SPX", "NAS100", "DJ30", "RUSSELL2000", "GER4
 BREAK = dict(ema=100, margin=0.5)
 X_TF = "4H"
 X_NAMES = ["NIFTY50", "BANKNIFTY", "SPX", "NAS100", "DJ30", "RUSSELL2000", "GER40", "FRA40", "UK100", "JPN225", "NL25", "IT40",
-           "SILVER", "XAUUSD"]
+           "AUS200", "SILVER", "XAUUSD"]
 # X reads near-24h futures for these: the cash index trades only part of the day, so its 4H EMA100 sits far from the one on a CFD chart.
 X_SYMBOL = {"NAS100": "NQ=F", "SPX": "ES=F", "DJ30": "YM=F", "RUSSELL2000": "RTY=F", "JPN225": "NIY=F"}
 DIGEST_HOUR_UTC = 6                 # daily "what's active" summary is sent by the first run at/after this UTC hour
