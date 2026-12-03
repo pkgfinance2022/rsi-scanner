@@ -131,6 +131,8 @@ BREAK = dict(ema=100, margin=0.5)
 X_TF = "4H"
 X_NAMES = ["NIFTY50", "BANKNIFTY", "SPX", "NAS100", "DJ30", "RUSSELL2000", "GER40", "FRA40", "UK100", "JPN225", "NL25", "IT40",
            "SILVER", "XAUUSD"]
+# X reads near-24h futures for these: the cash index trades only part of the day, so its 4H EMA100 sits far from the one on a CFD chart.
+X_SYMBOL = {"NAS100": "NQ=F", "SPX": "ES=F", "DJ30": "YM=F", "RUSSELL2000": "RTY=F", "JPN225": "NIY=F"}
 DIGEST_HOUR_UTC = 6                 # daily "what's active" summary is sent by the first run at/after this UTC hour
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "scanner_state.json")
@@ -438,11 +440,11 @@ def to_4h(df, continuous, anchor_hour):
     return out
 
 
-def load_4h(symbol, name):
+def load_4h(symbol, name, continuous=False):
     raw = yf.Ticker(symbol).history(period="730d", interval="1h", auto_adjust=False)
     if raw is None or raw.empty:
         return None
-    bars = to_4h(raw, name in CONTINUOUS or name in CRYPTO, 0 if name in CRYPTO else FX_ANCHOR_HOUR_UTC)
+    bars = to_4h(raw, continuous or name in CONTINUOUS or name in CRYPTO, 0 if name in CRYPTO else FX_ANCHOR_HOUR_UTC)
     now = datetime.now(timezone.utc)
     start_utc = pd.DatetimeIndex(bars["start"]).tz_convert("UTC")
     closed = start_utc + pd.Timedelta(hours=4) <= now
@@ -1019,28 +1021,44 @@ def main():
                         append_log(dict(sent_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), ticker=name, timeframe=tf,
                                         side="-", event="K", bar_time_utc=bar_iso, price=fmt(float(res[tf]["dd"]["long"]["c"][i]))))
 
-        if not args.fast and not args.demo and name in X_NAMES and X_TF in res:
-            times, last = res[X_TF]["times"], res[X_TF]["last"]
-            lookback = args.lookback or LOOKBACK[X_TF]
-            d = res[X_TF]["dd"]["long"]
-            for i, direction, e100 in break_events(d):
-                if i < last - lookback + 1:
-                    continue
-                side = "long" if direction == 1 else "short"
-                key, bar_iso = f"{name}|{X_TF}|{side}|X", times[i].isoformat()
-                if state.get(key) == bar_iso:
-                    continue
-                events, final = res[X_TF]["sides"][side]
-                e_recent = any(ev == "E" and 0 <= i - j <= CONF["win"] for j, ev, _, _ in events)
-                msg = break_message(name, direction, times[i], float(d["c"][i]), e100, float(d["emas"][i]), float(d["atr"][i]),
-                                    final["states"][i] == 2, e_recent)
-                print(msg)
-                if not args.dry_run:
-                    send_telegram(msg)
-                    state[key] = bar_iso
-                    sent += 1
-                    append_log(dict(sent_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), ticker=name, timeframe=X_TF,
-                                    side=side, event="X", bar_time_utc=bar_iso, price=fmt(float(d["c"][i]))))
+        if not args.fast and not args.demo and name in X_NAMES and X_TF in tfs:
+            xr = res.get(X_TF)
+            if name in X_SYMBOL:                      # futures data for this alert only (price levels differ a little from the CFD)
+                xr = None
+                try:
+                    bars = load_4h(X_SYMBOL[name], name, continuous=True)
+                    if bars is not None and len(bars) >= 260:
+                        d = indicators(bars)
+                        xr = dict(times=pd.DatetimeIndex(bars["start"]).tz_convert("UTC"), last=len(bars) - 1,
+                                  dd=dict(long=d, short=mirror(d)), sides={})
+                        for side, dd in xr["dd"].items():
+                            xr["sides"][side] = track(dd, None, ext_level=EXT_LEVEL.get(X_TF))
+                except Exception as e:
+                    print(f"{name} {X_TF} futures: error {type(e).__name__}: {e}")
+            if xr is not None:
+                times, last = xr["times"], xr["last"]
+                lookback = args.lookback or LOOKBACK[X_TF]
+                d = xr["dd"]["long"]
+                for i, direction, e100 in break_events(d):
+                    if i < last - lookback + 1:
+                        continue
+                    side = "long" if direction == 1 else "short"
+                    key, bar_iso = f"{name}|{X_TF}|{side}|X", times[i].isoformat()
+                    if state.get(key) == bar_iso:
+                        continue
+                    events, final = xr["sides"][side]
+                    e_recent = any(ev == "E" and 0 <= i - j <= CONF["win"] for j, ev, _, _ in events)
+                    msg = break_message(name, direction, times[i], float(d["c"][i]), e100, float(d["emas"][i]), float(d["atr"][i]),
+                                        final["states"][i] == 2, e_recent)
+                    if name in X_SYMBOL:
+                        msg += chr(10) + "(futures data: levels differ a little from your chart)"
+                    print(msg)
+                    if not args.dry_run:
+                        send_telegram(msg)
+                        state[key] = bar_iso
+                        sent += 1
+                        append_log(dict(sent_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), ticker=name, timeframe=X_TF,
+                                        side=side, event="X", bar_time_utc=bar_iso, price=fmt(float(d["c"][i]))))
 
         if not args.fast and not args.demo and name in C_NAMES:
             for tf in res:
