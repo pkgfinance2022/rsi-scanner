@@ -124,6 +124,13 @@ COIL_TFS = ()     # K alerts switched OFF (2026-11-18: tested as noise, no edge)
 CONF = dict(ema=100, margin=0.5, win=40)
 C_TFS = ("4H", "D", "W")
 C_NAMES = ["NIFTY50", "BANKNIFTY", "SPX", "NAS100", "DJ30", "RUSSELL2000", "GER40", "FRA40", "UK100", "JPN225", "NL25", "IT40"]
+# X = EMA100 break: a 4H candle CLOSES beyond the EMA100 by margin x ATR, up or down, with or without any RSI symptom. The next X is always the
+# other direction (price must close beyond the line on the other side), so chop around the line does not repeat it. Same rule as
+# rsi_ema100_break_v1.pine. For these instruments it replaces the 4H C message (C stays on Daily / Weekly). Set X_NAMES = [] to turn it off.
+BREAK = dict(ema=100, margin=0.5)
+X_TF = "4H"
+X_NAMES = ["NIFTY50", "BANKNIFTY", "SPX", "NAS100", "DJ30", "RUSSELL2000", "GER40", "FRA40", "UK100", "JPN225", "NL25", "IT40",
+           "SILVER", "XAUUSD"]
 DIGEST_HOUR_UTC = 6                 # daily "what's active" summary is sent by the first run at/after this UTC hour
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "scanner_state.json")
@@ -232,6 +239,38 @@ def conf_message(name, tf, side, bar_time, price, ema100, ema200, atr, stop, rea
     return (f"{'🟩' if up else '🟥'} {name} {tf} {side.upper()} | C: confirmation, closed convincingly {word} EMA100 while {sym}. (bar {when})\n"
             f"Price {fmt(price)} | EMA100 {fmt(ema100)} | stop idea {fmt(stop)} | EMA200 target {fmt(tgt)} ({rr})\n"
             f"Meant as a confirmation for an E trade you already have (stay in). As a late new entry it tested no better than E.")
+
+
+def break_events(d):
+    """EMA100 breaks on the long frame. Returns [(i, direction, ema100)], direction +1 = broke up, -1 = broke down."""
+    c, atr = d["c"], d["atr"]
+    e100 = ema(pd.Series(c), BREAK["ema"]).values
+    side, out = 0, []
+    for i in range(P["slow"], len(c)):
+        band = BREAK["margin"] * atr[i]
+        new = 1 if c[i] > e100[i] + band else (-1 if c[i] < e100[i] - band else side)
+        if new != side:
+            if side != 0:
+                out.append((i, new, float(e100[i])))
+            side = new
+    return out
+
+
+def break_message(name, direction, bar_time, price, ema100, ema200, atr, line_on, e_recent):
+    up = direction == 1
+    gap = (ema200 - price) * direction
+    if gap > 0.5 * atr:
+        path = f"EMA200 ahead at {fmt(ema200)} ({gap / atr:.1f} ATR, {100 * gap / abs(price):.2f}% away)"
+    elif gap > -0.5 * atr:
+        path = f"EMA200 is right here at {fmt(ema200)}"
+    else:
+        path = f"EMA200 is already behind, at {fmt(ema200)}"
+    sym = [t for t, on in ((f"{'green' if up else 'red'} line on the chart", line_on), (f"E in the last {CONF['win']} bars", e_recent)) if on]
+    return (f"{'🟩' if up else '🟥'} {name} 4H | EMA100 broken {'UP' if up else 'DOWN'}: candle closed convincingly {'above' if up else 'below'} it. "
+            f"(bar {bar_time:%Y-%m-%d %H:%M} UTC)\n"
+            f"Price {fmt(price)} | EMA100 {fmt(ema100)}\n"
+            f"{path}\n"
+            f"{'Backed by: ' + ', '.join(sym) if sym else 'No E or line behind it.'}")
 
 
 def mirror(d):
@@ -980,9 +1019,32 @@ def main():
                         append_log(dict(sent_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), ticker=name, timeframe=tf,
                                         side="-", event="K", bar_time_utc=bar_iso, price=fmt(float(res[tf]["dd"]["long"]["c"][i]))))
 
+        if not args.fast and not args.demo and name in X_NAMES and X_TF in res:
+            times, last = res[X_TF]["times"], res[X_TF]["last"]
+            lookback = args.lookback or LOOKBACK[X_TF]
+            d = res[X_TF]["dd"]["long"]
+            for i, direction, e100 in break_events(d):
+                if i < last - lookback + 1:
+                    continue
+                side = "long" if direction == 1 else "short"
+                key, bar_iso = f"{name}|{X_TF}|{side}|X", times[i].isoformat()
+                if state.get(key) == bar_iso:
+                    continue
+                events, final = res[X_TF]["sides"][side]
+                e_recent = any(ev == "E" and 0 <= i - j <= CONF["win"] for j, ev, _, _ in events)
+                msg = break_message(name, direction, times[i], float(d["c"][i]), e100, float(d["emas"][i]), float(d["atr"][i]),
+                                    final["states"][i] == 2, e_recent)
+                print(msg)
+                if not args.dry_run:
+                    send_telegram(msg)
+                    state[key] = bar_iso
+                    sent += 1
+                    append_log(dict(sent_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), ticker=name, timeframe=X_TF,
+                                    side=side, event="X", bar_time_utc=bar_iso, price=fmt(float(d["c"][i]))))
+
         if not args.fast and not args.demo and name in C_NAMES:
             for tf in res:
-                if tf not in C_TFS:
+                if tf not in C_TFS or (tf == X_TF and name in X_NAMES):
                     continue
                 times, last = res[tf]["times"], res[tf]["last"]
                 lookback = args.lookback or LOOKBACK[tf]
