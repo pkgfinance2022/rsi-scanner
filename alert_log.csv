@@ -129,3 +129,4 @@ sent_utc,ticker,timeframe,side,event,bar_time_utc,price,line_level,risk_pct,ema2
 2026-12-04 05:03,SPX,4H,short,X,2026-12-04T01:00:00+00:00,7344.75,,,,,,
 2026-12-04 05:03,XAUUSD,4H,short,X,2026-12-04T01:00:00+00:00,3700,,,,,,
 2026-12-04 05:03,SILVER,4H,short,X,2026-12-04T01:00:00+00:00,44.45,,,,,,
+2026-12-04 09:03,NAS100,4H,short,X,2026-12-04T01:00:00+00:00,27106.5,,,,,,
