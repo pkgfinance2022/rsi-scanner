@@ -217,3 +217,4 @@ sent_utc,ticker,timeframe,side,event,bar_time_utc,price,line_level,risk_pct,ema2
 2026-12-10 21:03,XAUUSD,4H,short,X,2026-12-10T17:00:00+00:00,3718.2,,,,,,
 2026-12-11 03:54,AUS200,4H,short,X,2026-12-10T23:00:00+00:00,8887.8,,,,,,
 2026-12-11 09:03,USOIL,4H,long,FAIL,2026-12-11T05:00:00+00:00,,79.07,,,,,4H:- D:- W:-
+2026-12-12 05:03,ALUMINIUM,W,short,TARGET,2026-12-07T05:00:00+00:00,,2792.73,,,,,4H:- D:- W:-
