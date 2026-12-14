@@ -137,7 +137,9 @@ X_SYMBOL = {"NAS100": "NQ=F", "SPX": "ES=F", "DJ30": "YM=F", "RUSSELL2000": "RTY
 # no E / B / line / C / EMA100 break alerts and no daily summary. Set PINK_ONLY = False to get all of those back.
 PINK_ONLY = True
 PINK = dict(slope=3, look=20, quiet=5, gap=5)   # gap: a mark is "new" only if the same kind was absent for the previous 5 candles
-PINK_NAMES = list(FAST_WATCH)                   # the TradingView watchlist
+PINK_NAMES = list(FAST_WATCH) + ["DXY"]         # the TradingView watchlist plus the dollar index
+# D = the divergence label of the same Pine script, sent in the same daily summary (same defaults as its "Divergence" settings)
+DIV = dict(ext=35.0, look=40, gap=8, major=100)
 PINK_LOOKBACK = 3                               # closed daily candles checked (dedupe prevents repeats)
 PINK_HOUR, PINK_TZ = 20, "Europe/Amsterdam"      # ONE summary a day: sent by the first run at/after this local time
 DIGEST_HOUR_UTC = 6                 # daily "what's active" summary is sent by the first run at/after this UTC hour
@@ -919,7 +921,32 @@ def pink_events(d):
     return out
 
 
+def div_events(d):
+    """D marks. Returns [(i, kind)], kind "bottom" or "top". Bottom: RSI was <= ext at a major low within `look` bars, EMA20 has since made
+    a lower value, and only now (at least `gap` bars later) price closes back above EMA20. Top = the mirror image."""
+    out = []
+    look, gap, major = DIV["look"], DIV["gap"], DIV["major"]
+    for kind, dd in (("bottom", d), ("top", mirror(d))):
+        r, e, l, c = dd["rsi"], dd["emaf"], dd["l"], dd["c"]
+        used = -1
+        for i in range(max(P["slow"], look + major), len(c)):
+            if not (c[i] > e[i] and c[i - 1] <= e[i - 1]):
+                continue
+            a = i - look + 1 + int(np.argmin(r[i - look + 1:i + 1]))     # bar of the RSI extreme
+            if a == used or r[a] > DIV["ext"] or i - a < gap:
+                continue
+            if np.min(l[a - 4:min(a + 5, i + 1)]) > np.min(l[a - major + 1:a + 1]):     # not a major low / high
+                continue
+            if np.min(e[a + 1:i + 1]) < e[a]:
+                used = a
+                out.append((i, kind))
+    return sorted(out)
+
+
 def pink_line(name, kind, bar_time, price):
+    if kind in ("bottom", "top"):
+        return (f"🔷 {name} 1D | D: divergence at a {kind.upper()} (price closed back {'above' if kind == 'bottom' else 'below'} EMA20). "
+                f"Close {fmt(price)} (candle {bar_time:%Y-%m-%d})")
     what = ("EMA20 still rising, but it is tiring (watch for a turn DOWN)" if kind == "heavy"
             else "EMA20 still falling, but it is tiring (watch for a turn UP)")
     return f"🟣 {name} 1D | {what}. Close {fmt(price)} (candle {bar_time:%Y-%m-%d})"
@@ -948,7 +975,7 @@ def pink_scan(args):
             loaded += 1
             d = indicators(bars)
             times = bars.index                    # the exchange's own date (converting to UTC shows Asia / Europe a day early)
-            for i, kind in pink_events(d):
+            for i, kind in pink_events(d) + div_events(d):
                 if not args.demo and i < len(bars) - (args.lookback or PINK_LOOKBACK):
                     continue
                 key, bar_iso = f"{name}|D|{kind}|P", times[i].isoformat()
@@ -957,27 +984,29 @@ def pink_scan(args):
         except Exception as e:
             print(f"{name} D: error {type(e).__name__}: {e}")
     if args.demo:                             # the 5 latest past marks, one per instrument, as a sample; no state, no log
-        latest = {f[2]: f for f in sorted(found, key=lambda f: f[4].date())}
-        sample = sorted(latest.values(), key=lambda f: f[4].date())[-5:]
+        sample = []
+        for kinds in (("heavy", "lifting"), ("bottom", "top")):     # 3 latest of each sort
+            latest = {f[2]: f for f in sorted(found, key=lambda f: f[4].date()) if f[3] in kinds}
+            sample += sorted(latest.values(), key=lambda f: f[4].date())[-3:]
         msg = "\n".join(["\U0001F9EA SAMPLE (past marks, not a live alert)"] + [pink_line(n, k, bt, pr) for _, _, n, k, bt, pr in sample])
         print(msg)
         if not args.dry_run:
             send_telegram(msg)
         return
     if found:
-        msg = "\n".join([f"Pink marks, {local:%a %d %b}"] + [pink_line(name, kind, t, price) for _, _, name, kind, t, price in found])
+        msg = "\n".join([f"Daily marks, {local:%a %d %b}"] + [pink_line(name, kind, t, price) for _, _, name, kind, t, price in found])
         print(msg)
         if not args.dry_run:
             send_telegram(msg)
             for key, bar_iso, name, kind, _, price in found:
                 state[key] = bar_iso
                 append_log(dict(sent_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), ticker=name, timeframe="D",
-                                side="short" if kind == "heavy" else "long", event="P", bar_time_utc=bar_iso, price=fmt(price)))
+                                side="short" if kind in ("heavy", "top") else "long", event="DIV" if kind in ("bottom", "top") else "P", bar_time_utc=bar_iso, price=fmt(price)))
     if daily and loaded >= 0.8 * len(names):      # if Yahoo failed for many instruments, try again next hour
         state["_pink_date"] = today
     if not args.dry_run:
         save_state(state)
-    print("dry run done" if args.dry_run else f"done, {len(found)} pink mark(s), {loaded}/{len(names)} instruments loaded")
+    print("dry run done" if args.dry_run else f"done, {len(found)} mark(s), {loaded}/{len(names)} instruments loaded")
     if loaded == 0:
         raise SystemExit("No ticker data could be loaded (Yahoo may be blocking this machine).")
 
