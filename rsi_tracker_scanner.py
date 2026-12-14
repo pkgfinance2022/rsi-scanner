@@ -942,13 +942,21 @@ def pink_scan(args):
             d = indicators(bars)
             times = bars.index                    # the exchange's own date (converting to UTC shows Asia / Europe a day early)
             for i, kind in pink_events(d):
-                if i < len(bars) - (args.lookback or PINK_LOOKBACK):
+                if not args.demo and i < len(bars) - (args.lookback or PINK_LOOKBACK):
                     continue
                 key, bar_iso = f"{name}|D|{kind}|P", times[i].isoformat()
-                if state.get(key) != bar_iso:
+                if args.demo or state.get(key) != bar_iso:
                     found.append((key, bar_iso, name, kind, times[i], float(d["c"][i])))
         except Exception as e:
             print(f"{name} D: error {type(e).__name__}: {e}")
+    if args.demo:                             # the 5 latest past marks, one per instrument, as a sample; no state, no log
+        latest = {f[2]: f for f in sorted(found, key=lambda f: f[4].date())}
+        sample = sorted(latest.values(), key=lambda f: f[4].date())[-5:]
+        msg = "\n".join(["\U0001F9EA SAMPLE (past marks, not a live alert)"] + [pink_line(n, k, bt, pr) for _, _, n, k, bt, pr in sample])
+        print(msg)
+        if not args.dry_run:
+            send_telegram(msg)
+        return
     if found:
         msg = "\n".join(pink_line(name, kind, t, price) for _, _, name, kind, t, price in found)   # one message per run
         print(msg)
@@ -985,7 +993,7 @@ def main():
         print("test message sent")
         return
 
-    if PINK_ONLY and not (args.fast or args.demo):
+    if PINK_ONLY and not args.fast:
         pink_scan(args)
         return
 
