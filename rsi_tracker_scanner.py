@@ -139,7 +139,7 @@ PINK_ONLY = True
 PINK = dict(slope=3, look=20, quiet=5, gap=5)   # gap: a mark is "new" only if the same kind was absent for the previous 5 candles
 PINK_NAMES = list(FAST_WATCH)                   # the TradingView watchlist
 PINK_LOOKBACK = 3                               # closed daily candles checked (dedupe prevents repeats)
-PINK_HOUR, PINK_TZ = 7, "Europe/Amsterdam"      # ONE summary a day: sent by the first run at/after this local time
+PINK_HOUR, PINK_TZ = 20, "Europe/Amsterdam"      # ONE summary a day: sent by the first run at/after this local time
 DIGEST_HOUR_UTC = 6                 # daily "what's active" summary is sent by the first run at/after this UTC hour
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "scanner_state.json")
