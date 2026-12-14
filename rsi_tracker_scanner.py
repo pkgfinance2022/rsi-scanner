@@ -133,6 +133,12 @@ X_NAMES = ["NIFTY50", "BANKNIFTY", "SPX", "NAS100", "DJ30", "RUSSELL2000", "GER4
            "AUS200", "SILVER", "XAUUSD"]
 # X reads near-24h futures for these: the cash index trades only part of the day, so its 4H EMA100 sits far from the one on a CFD chart.
 X_SYMBOL = {"NAS100": "NQ=F", "SPX": "ES=F", "DJ30": "YM=F", "RUSSELL2000": "RTY=F", "JPN225": "NIY=F"}
+# P = the pink marks of rsi_ema_heavy_v1.pine ("tiring"), on closed Daily candles. While PINK_ONLY is True it is the ONLY thing sent to Telegram:
+# no E / B / line / C / EMA100 break alerts and no daily summary. Set PINK_ONLY = False to get all of those back.
+PINK_ONLY = True
+PINK = dict(slope=3, look=20, quiet=5, gap=5)   # gap: a mark is "new" only if the same kind was absent for the previous 5 candles
+PINK_NAMES = list(FAST_WATCH)                   # the TradingView watchlist
+PINK_LOOKBACK = 2                               # closed daily candles checked each run (dedupe prevents repeats)
 DIGEST_HOUR_UTC = 6                 # daily "what's active" summary is sent by the first run at/after this UTC hour
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "scanner_state.json")
@@ -892,6 +898,73 @@ def paper_stats(led):
     return line
 
 
+# ---------------------------------------------------------------- pink marks (Daily)
+def pink_events(d):
+    """Starts of a pink patch. Returns [(i, kind)]: kind "heavy" = EMA20 rising but RSI below its MA and no new high lately;
+    "lifting" = the mirror image while EMA20 is falling. Same rule as the band in rsi_ema_heavy_v1.pine."""
+    e, r, m, h, l = d["emaf"], d["rsi"], d["rsima"], d["h"], d["l"]
+    look, quiet, slope = PINK["look"], PINK["quiet"], PINK["slope"]
+    out, last = [], {"heavy": -10 ** 9, "lifting": -10 ** 9}
+    for i in range(max(look, slope), len(e)):
+        since_high = int(np.argmax(h[i - look + 1:i + 1][::-1]))
+        since_low = int(np.argmin(l[i - look + 1:i + 1][::-1]))
+        on = dict(heavy=e[i] > e[i - slope] and r[i] < m[i] and since_high >= quiet,
+                  lifting=e[i] < e[i - slope] and r[i] > m[i] and since_low >= quiet)
+        for kind, hit in on.items():
+            if hit:
+                if i - last[kind] > PINK["gap"]:
+                    out.append((i, kind))
+                last[kind] = i
+    return out
+
+
+def pink_line(name, kind, bar_time, price):
+    what = ("EMA20 still rising, but it is tiring (watch for a turn DOWN)" if kind == "heavy"
+            else "EMA20 still falling, but it is tiring (watch for a turn UP)")
+    return f"🟣 {name} 1D | {what}. Close {fmt(price)} (candle {bar_time:%Y-%m-%d})"
+
+
+def pink_scan(args):
+    names = [n.strip() for n in args.only.split(",")] if args.only else PINK_NAMES
+    state = load_state()
+    found, loaded = [], 0
+    for name in names:
+        sym = TICKERS_CFG.get(name)
+        if not sym:
+            print(f"unknown ticker {name}")
+            continue
+        try:
+            bars = load_bars(sym, name, "D")
+            if bars is None or len(bars) < 260:
+                print(f"{name} D: not enough data ({0 if bars is None else len(bars)} bars)")
+                continue
+            loaded += 1
+            d = indicators(bars)
+            times = bars.index                    # the exchange's own date (converting to UTC shows Asia / Europe a day early)
+            for i, kind in pink_events(d):
+                if i < len(bars) - (args.lookback or PINK_LOOKBACK):
+                    continue
+                key, bar_iso = f"{name}|D|{kind}|P", times[i].isoformat()
+                if state.get(key) != bar_iso:
+                    found.append((key, bar_iso, name, kind, times[i], float(d["c"][i])))
+        except Exception as e:
+            print(f"{name} D: error {type(e).__name__}: {e}")
+    if found:
+        msg = "\n".join(pink_line(name, kind, t, price) for _, _, name, kind, t, price in found)   # one message per run
+        print(msg)
+        if not args.dry_run:
+            send_telegram(msg)
+            for key, bar_iso, name, kind, _, price in found:
+                state[key] = bar_iso
+                append_log(dict(sent_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), ticker=name, timeframe="D",
+                                side="short" if kind == "heavy" else "long", event="P", bar_time_utc=bar_iso, price=fmt(price)))
+    if not args.dry_run:
+        save_state(state)
+    print("dry run done" if args.dry_run else f"done, {len(found)} pink mark(s), {loaded}/{len(names)} instruments loaded")
+    if loaded == 0:
+        raise SystemExit("No ticker data could be loaded (Yahoo may be blocking this machine).")
+
+
 # ---------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
@@ -910,6 +983,10 @@ def main():
     if args.test_telegram:
         send_telegram("✅ RSI scanner (4H, D, W) connected. Test message from rsi_tracker_scanner.py")
         print("test message sent")
+        return
+
+    if PINK_ONLY and not (args.fast or args.demo):
+        pink_scan(args)
         return
 
     names = [n.strip() for n in args.only.split(",")] if args.only else list(TICKERS_CFG)
