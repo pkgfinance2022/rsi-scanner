@@ -138,7 +138,8 @@ X_SYMBOL = {"NAS100": "NQ=F", "SPX": "ES=F", "DJ30": "YM=F", "RUSSELL2000": "RTY
 PINK_ONLY = True
 PINK = dict(slope=3, look=20, quiet=5, gap=5)   # gap: a mark is "new" only if the same kind was absent for the previous 5 candles
 PINK_NAMES = list(FAST_WATCH)                   # the TradingView watchlist
-PINK_LOOKBACK = 2                               # closed daily candles checked each run (dedupe prevents repeats)
+PINK_LOOKBACK = 3                               # closed daily candles checked (dedupe prevents repeats)
+PINK_HOUR, PINK_TZ = 7, "Europe/Amsterdam"      # ONE summary a day: sent by the first run at/after this local time
 DIGEST_HOUR_UTC = 6                 # daily "what's active" summary is sent by the first run at/after this UTC hour
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "scanner_state.json")
@@ -927,6 +928,12 @@ def pink_line(name, kind, bar_time, price):
 def pink_scan(args):
     names = [n.strip() for n in args.only.split(",")] if args.only else PINK_NAMES
     state = load_state()
+    local = pd.Timestamp.now(tz=PINK_TZ)
+    today = local.strftime("%Y-%m-%d")
+    daily = not (args.demo or args.dry_run or args.only)      # the real once-a-day run
+    if daily and (local.hour < PINK_HOUR or state.get("_pink_date") == today):
+        print(f"pink summary: {'already done today' if state.get('_pink_date') == today else f'waiting for {PINK_HOUR}:00 {PINK_TZ}'}")
+        return
     found, loaded = [], 0
     for name in names:
         sym = TICKERS_CFG.get(name)
@@ -958,7 +965,7 @@ def pink_scan(args):
             send_telegram(msg)
         return
     if found:
-        msg = "\n".join(pink_line(name, kind, t, price) for _, _, name, kind, t, price in found)   # one message per run
+        msg = "\n".join([f"Pink marks, {local:%a %d %b}"] + [pink_line(name, kind, t, price) for _, _, name, kind, t, price in found])
         print(msg)
         if not args.dry_run:
             send_telegram(msg)
@@ -966,6 +973,8 @@ def pink_scan(args):
                 state[key] = bar_iso
                 append_log(dict(sent_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), ticker=name, timeframe="D",
                                 side="short" if kind == "heavy" else "long", event="P", bar_time_utc=bar_iso, price=fmt(price)))
+    if daily and loaded >= 0.8 * len(names):      # if Yahoo failed for many instruments, try again next hour
+        state["_pink_date"] = today
     if not args.dry_run:
         save_state(state)
     print("dry run done" if args.dry_run else f"done, {len(found)} pink mark(s), {loaded}/{len(names)} instruments loaded")
