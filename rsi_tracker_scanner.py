@@ -943,7 +943,25 @@ def div_events(d):
     return sorted(out)
 
 
-def pink_line(name, kind, bar_time, price):
+def colour_events(d):
+    """EMA20 colour changes (green = higher than 3 candles ago, orange = lower). Returns [(i, kind)], kind "green" or "orange"."""
+    e, s = d["emaf"], PINK["slope"]
+    out, last = [], 0
+    for i in range(P["slow"], len(e)):
+        now = 1 if e[i] > e[i - s] else (-1 if e[i] < e[i - s] else last)
+        if now != last and last != 0:
+            out.append((i, "green" if now == 1 else "orange"))
+        last = now
+    return out
+
+
+def pink_line(name, kind, bar_time, price, tf="D"):
+    if tf == "W":
+        what = {"bottom": "🔷 {} 1W | D: divergence at a BOTTOM (price closed back above EMA20).",
+                "top": "🔷 {} 1W | D: divergence at a TOP (price closed back below EMA20).",
+                "green": "🟢 {} 1W | EMA20 turned from orange to GREEN.",
+                "orange": "🟠 {} 1W | EMA20 turned from green to ORANGE."}[kind].format(name)
+        return f"{what} Close {fmt(price)} (week of {bar_time:%Y-%m-%d})"
     if kind in ("bottom", "top"):
         return (f"🔷 {name} 1D | D: divergence at a {kind.upper()} (price closed back {'above' if kind == 'bottom' else 'below'} EMA20). "
                 f"Close {fmt(price)} (candle {bar_time:%Y-%m-%d})")
@@ -983,25 +1001,39 @@ def pink_scan(args):
                     found.append((key, bar_iso, name, kind, times[i], float(d["c"][i])))
         except Exception as e:
             print(f"{name} D: error {type(e).__name__}: {e}")
+        try:                                  # Weekly: D marks and EMA20 colour changes, only the week that just closed
+            bars = load_bars(sym, name, "W")
+            if bars is None or len(bars) < 260:
+                continue
+            d = indicators(bars)
+            for i, kind in div_events(d) + colour_events(d):
+                if not args.demo and i < len(bars) - 1:
+                    continue
+                key, bar_iso = f"{name}|W|{kind}|P", bars.index[i].isoformat()
+                if args.demo or state.get(key) != bar_iso:
+                    found.append((key, bar_iso, name, kind, bars.index[i], float(d["c"][i])))
+        except Exception as e:
+            print(f"{name} W: error {type(e).__name__}: {e}")
     if args.demo:                             # the 5 latest past marks, one per instrument, as a sample; no state, no log
         sample = []
-        for kinds in (("heavy", "lifting"), ("bottom", "top")):     # 3 latest of each sort
-            latest = {f[2]: f for f in sorted(found, key=lambda f: f[4].date()) if f[3] in kinds}
+        for tf, kinds in (("D", ("heavy", "lifting")), ("D", ("bottom", "top")), ("W", ("bottom", "top", "green", "orange"))):     # 3 latest of each sort
+            latest = {f[2]: f for f in sorted(found, key=lambda f: f[4].date()) if f[3] in kinds and f"|{tf}|" in f[0]}
             sample += sorted(latest.values(), key=lambda f: f[4].date())[-3:]
-        msg = "\n".join(["\U0001F9EA SAMPLE (past marks, not a live alert)"] + [pink_line(n, k, bt, pr) for _, _, n, k, bt, pr in sample])
+        msg = "\n".join(["\U0001F9EA SAMPLE (past marks, not a live alert)"] + [pink_line(n, k, bt, pr, ky.split("|")[1]) for ky, _, n, k, bt, pr in sample])
         print(msg)
         if not args.dry_run:
             send_telegram(msg)
         return
     if found:
-        msg = "\n".join([f"Daily marks, {local:%a %d %b}"] + [pink_line(name, kind, t, price) for _, _, name, kind, t, price in found])
+        msg = "\n".join([f"Daily marks, {local:%a %d %b}"] + [pink_line(name, kind, t, price, key.split("|")[1]) for key, _, name, kind, t, price in found])
         print(msg)
         if not args.dry_run:
             send_telegram(msg)
             for key, bar_iso, name, kind, _, price in found:
                 state[key] = bar_iso
-                append_log(dict(sent_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), ticker=name, timeframe="D",
-                                side="short" if kind in ("heavy", "top") else "long", event="DIV" if kind in ("bottom", "top") else "P", bar_time_utc=bar_iso, price=fmt(price)))
+                append_log(dict(sent_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), ticker=name, timeframe=key.split("|")[1],
+                                side="short" if kind in ("heavy", "top", "orange") else "long",
+                                event={"bottom": "DIV", "top": "DIV", "green": "COL", "orange": "COL"}.get(kind, "P"), bar_time_utc=bar_iso, price=fmt(price)))
     if daily and loaded >= 0.8 * len(names):      # if Yahoo failed for many instruments, try again next hour
         state["_pink_date"] = today
     if not args.dry_run:
