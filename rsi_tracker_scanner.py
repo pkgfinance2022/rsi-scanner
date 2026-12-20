@@ -140,6 +140,9 @@ PINK = dict(slope=3, look=20, quiet=5, gap=5)   # gap: a mark is "new" only if t
 PINK_NAMES = list(FAST_WATCH) + ["DXY"]         # the TradingView watchlist plus the dollar index
 # D = the divergence label of the same Pine script, sent in the same daily summary (same defaults as its "Divergence" settings)
 DIV = dict(ext=35.0, look=40, gap=8, major=100)
+# Weekly / monthly EMA20 colour changes and TIRING, same rules as the W / M marks of rsi_ema_heavy_v1.pine (EMA view 32). The forming week / month is
+# rebuilt from each daily close. HTF["slope"] = the value of "EMA rising / falling = compared with this many bars ago" on your chart.
+HTF = dict(slope=1, hold=2, chop={"W": 4, "M": 3}, tire_look=20, tire_quiet=5, days=3)
 PINK_LOOKBACK = 3                               # closed daily candles checked (dedupe prevents repeats)
 PINK_HOUR, PINK_TZ = 20, "Europe/Amsterdam"      # ONE summary a day: sent by the first run at/after this local time
 DIGEST_HOUR_UTC = 6                 # daily "what's active" summary is sent by the first run at/after this UTC hour
@@ -955,7 +958,109 @@ def colour_events(d):
     return out
 
 
+
+def load_month_bars(symbol):
+    raw = yf.Ticker(symbol).history(period="max", interval="1mo", auto_adjust=False)
+    if raw is None or raw.empty:
+        return None
+    bars = raw[["Open", "High", "Low", "Close"]].dropna().copy()
+    idx = pd.DatetimeIndex(bars.index)
+    if idx.tz is None:
+        idx = idx.tz_localize("UTC")
+    bars.index = idx
+    bars["start"] = idx
+    return bars[(idx + pd.DateOffset(months=1)) <= pd.Timestamp.now(tz="UTC")]       # closed months only
+
+
+def htf_signals(dbars, hbars, tf):
+    """Weekly / monthly EMA20 colour changes read on the daily bars. Returns (events, state, tiring).
+    events: [(day, direction, turn_from_start, forming)] direction 1 = turning GREEN, 0 = turning ORANGE. Same logic as the Pine script:
+    the forming week / month = alpha * today's close + (1 - alpha) * last closed EMA; a turn must hold HTF['hold'] daily closes; a turn within
+    HTF['chop'][tf] weeks / months of the previous one is a range (no event)."""
+    slope, hold = HTF["slope"], HTF["hold"]
+    alpha = 2.0 / 21.0
+    hidx = pd.DatetimeIndex(hbars.index).tz_convert("UTC")
+    e = ema(pd.Series(hbars["Close"].values), 20).values
+    n = len(e)
+    rs = [1 if (j >= slope and e[j] > e[j - slope]) else 0 for j in range(n)]
+    span = pd.Timedelta(days=7) if tf == "W" else pd.DateOffset(months=1)
+    chop_len = pd.Timedelta(weeks=HTF["chop"][tf]) if tf == "W" else pd.Timedelta(days=30.4375 * HTF["chop"][tf])
+    didx = pd.DatetimeIndex(dbars.index).tz_convert("UTC")
+    closes = dbars["Close"].values
+    forming_from = hidx[-1] + span
+    events, run, prevflip, prev_j = [], 0, False, None
+    last_t = last_t_prev = None
+    open_event = False
+    dir_l, since_l, since_prev, since_bar = 0, None, None, None
+    start = max(0, len(didx) - 1500)
+    for k in range(start, len(didx)):
+        t, c = didx[k], closes[k]
+        pos = hidx.searchsorted(t, side="right") - 1
+        if pos < 0:
+            continue
+        j = n if t >= forming_from else pos
+        if j - slope < 0 or j - 1 < 0:
+            continue
+        rsN = 1 if alpha * c + (1 - alpha) * e[j - 1] > e[j - slope] else 0
+        raw = rsN != rs[j - 1]
+        new_bar = j != prev_j
+        run = run + 1 if raw else 0
+        flip = raw and run >= hold
+        begin = flip and (not prevflip or new_bar)
+        if new_bar and open_event:
+            events[-1]["forming"] = False                      # the week / month closed with the turn still on
+            open_event = False
+        if prevflip and not flip and not new_bar and open_event:
+            events.pop()                                       # the line turned back before the close: no mark
+            last_t = last_t_prev
+            open_event = False
+        chop = HTF["chop"][tf] > 0 and last_t is not None and (t - last_t) < chop_len
+        if begin:
+            if not chop:
+                events.append(dict(day=dbars.index[k], dir=rsN, visual=hbars.index[j - 1], forming=True))
+                last_t_prev, last_t = last_t, t
+                open_event = True
+            else:
+                last_t = t
+            in_range = chop
+        # colour now and since when (the forming week / month counts)
+        dN = 1 if rsN == 1 else -1
+        if dN != dir_l:
+            if dir_l != 0:
+                if since_bar == j:
+                    since_l, since_bar = since_prev, None
+                else:
+                    since_prev, since_l, since_bar = since_l, hbars.index[j - 1], j
+            dir_l = dN
+        prevflip, prev_j = flip, j
+    in_range_now = last_t is not None and (didx[-1] - last_t) < chop_len and bool(events) is not None
+    state = dict(dir=dir_l, since=since_l, forming=prevflip)
+    # TIRING on the closed weekly / monthly bars
+    hd = indicators(hbars)
+    look, quiet = HTF["tire_look"], HTF["tire_quiet"]
+    tir = []
+    prev_td = 0
+    for j in range(max(look, slope), n):
+        sh = int(np.argmax(hd["h"][j - look + 1:j + 1][::-1])); sl = int(np.argmin(hd["l"][j - look + 1:j + 1][::-1]))
+        rising = hd["emaf"][j] > hd["emaf"][j - slope]; falling = hd["emaf"][j] < hd["emaf"][j - slope]
+        td = 1 if (rising and hd["rsi"][j] < hd["rsima"][j] and sh >= quiet) else (-1 if (falling and hd["rsi"][j] > hd["rsima"][j] and sl >= quiet) else 0)
+        if td != 0 and td != prev_td:
+            tir.append(dict(bar=hbars.index[j], td=td, last=(j == n - 1)))
+        prev_td = td
+    return events, state, tir
+
+
 def pink_line(name, kind, bar_time, price, tf="D"):
+    if kind.startswith(("turn_", "tire_")):
+        word = "weekly" if tf == "W" else "monthly"
+        if kind.startswith("tire_"):
+            what = ("still rising, but the RSI is under its MA and there has been no new high for a while" if kind == "tire_up"
+                    else "still falling, but the RSI is over its MA and there has been no new low for a while")
+            return f"🟣 {name} {tf}~ | the {word} line is TIRING ({what}). Since the {word} candle of {bar_time:%d %b %Y}. Often comes before a colour change."
+        up = kind.startswith("turn_green")
+        status = "Not confirmed until the {} closes.".format("week" if tf == "W" else "month") if kind.endswith("forming") else "Confirmed at the close."
+        return (f"{'🟢' if up else '🟠'} {name} {tf}{'▲' if up else '▼'} | the {word} EMA20 line is turning {'GREEN (rising)' if up else 'ORANGE (falling)'}. "
+                f"Seen {bar_time:%d %b %Y}; on the {word} chart the line bends from the candle of {price:%d %b %Y}. {status}")
     if tf == "W":
         what = {"bottom": "🔷 {} 1W | D: divergence at a BOTTOM (price closed back above EMA20).",
                 "top": "🔷 {} 1W | D: divergence at a TOP (price closed back below EMA20).",
@@ -1001,12 +1106,12 @@ def pink_scan(args):
                     found.append((key, bar_iso, name, kind, times[i], float(d["c"][i])))
         except Exception as e:
             print(f"{name} D: error {type(e).__name__}: {e}")
-        try:                                  # Weekly: D marks and EMA20 colour changes, only the week that just closed
+        try:                                  # Weekly: D marks, only the week that just closed
             bars = load_bars(sym, name, "W")
             if bars is None or len(bars) < 260:
                 continue
             d = indicators(bars)
-            for i, kind in div_events(d) + colour_events(d):
+            for i, kind in div_events(d):
                 if not args.demo and i < len(bars) - 1:
                     continue
                 key, bar_iso = f"{name}|W|{kind}|P", bars.index[i].isoformat()
@@ -1014,9 +1119,36 @@ def pink_scan(args):
                     found.append((key, bar_iso, name, kind, bars.index[i], float(d["c"][i])))
         except Exception as e:
             print(f"{name} W: error {type(e).__name__}: {e}")
+        try:                                  # Weekly and monthly EMA20 colour changes (forming week / month) and TIRING, read on the daily bars
+            dbars = load_bars(sym, name, "D")
+            for tf in ("W", "M"):
+                hb = load_bars(sym, name, "W") if tf == "W" else load_month_bars(sym)
+                if dbars is None or hb is None or len(hb) < 60:
+                    continue
+                evs, st, tir = htf_signals(dbars, hb, tf)
+                cut = dbars.index[-1] - pd.Timedelta(days=HTF["days"])
+                for ev in evs:
+                    if not args.demo and ev["day"] < cut:
+                        continue
+                    kind = ("turn_green" if ev["dir"] == 1 else "turn_orange") + ("_forming" if ev["forming"] else "")
+                    base = kind.replace("_forming", "")
+                    key, bar_iso = f"{name}|{tf}|{base}|H", ev["day"].isoformat()
+                    if args.demo or state.get(key) != bar_iso:
+                        found.append((key, bar_iso, name, kind, ev["day"], ev["visual"]))
+                for tr in tir:
+                    if not args.demo and not tr["last"]:
+                        continue
+                    kind = "tire_up" if tr["td"] == 1 else "tire_dn"
+                    key, bar_iso = f"{name}|{tf}|{kind}|H", tr["bar"].isoformat()
+                    if args.demo or state.get(key) != bar_iso:
+                        found.append((key, bar_iso, name, kind, tr["bar"], tr["bar"]))
+                if args.only:
+                    print(f"  {name} {tf}: line {'GREEN' if st['dir'] == 1 else 'ORANGE'} since {st['since']:%d %b %y}" + (" | just turned" if st['forming'] else ""))
+        except Exception as e:
+            print(f"{name} W/M signals: error {type(e).__name__}: {e}")
     if args.demo:                             # the 5 latest past marks, one per instrument, as a sample; no state, no log
         sample = []
-        for tf, kinds in (("D", ("heavy", "lifting")), ("D", ("bottom", "top")), ("W", ("bottom", "top", "green", "orange"))):     # 3 latest of each sort
+        for tf, kinds in (("D", ("heavy", "lifting")), ("D", ("bottom", "top")), ("W", ("bottom", "top", "green", "orange")), ("W", ("turn_green", "turn_orange", "turn_green_forming", "turn_orange_forming", "tire_up", "tire_dn")), ("M", ("turn_green", "turn_orange", "turn_green_forming", "turn_orange_forming", "tire_up", "tire_dn"))):     # 3 latest of each sort
             latest = {f[2]: f for f in sorted(found, key=lambda f: f[4].date()) if f[3] in kinds and f"|{tf}|" in f[0]}
             sample += sorted(latest.values(), key=lambda f: f[4].date())[-3:]
         msg = "\n".join(["\U0001F9EA SAMPLE (past marks, not a live alert)"] + [pink_line(n, k, bt, pr, ky.split("|")[1]) for ky, _, n, k, bt, pr in sample])
@@ -1032,8 +1164,8 @@ def pink_scan(args):
             for key, bar_iso, name, kind, _, price in found:
                 state[key] = bar_iso
                 append_log(dict(sent_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), ticker=name, timeframe=key.split("|")[1],
-                                side="short" if kind in ("heavy", "top", "orange") else "long",
-                                event={"bottom": "DIV", "top": "DIV", "green": "COL", "orange": "COL"}.get(kind, "P"), bar_time_utc=bar_iso, price=fmt(price)))
+                                side="short" if kind in ("heavy", "top", "orange", "tire_up") or kind.startswith("turn_orange") else "long",
+                                event={"bottom": "DIV", "top": "DIV", "green": "COL", "orange": "COL"}.get(kind.split("_forming")[0], "HTF" if kind.startswith(("turn_", "tire_")) else "P"), bar_time_utc=bar_iso, price="" if kind.startswith(("turn_", "tire_")) else fmt(price)))
     if daily and loaded >= 0.8 * len(names):      # if Yahoo failed for many instruments, try again next hour
         state["_pink_date"] = today
     if not args.dry_run:
