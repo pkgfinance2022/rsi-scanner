@@ -990,6 +990,7 @@ def htf_signals(dbars, hbars, tf):
     forming_from = hidx[-1] + span
     events, run, prevflip, prev_j = [], 0, False, None
     range_flag = False
+    made = False
     last_t = last_t_prev = None
     open_event = False
     dir_l, since_l, since_prev, since_bar = 0, None, None, None
@@ -1016,7 +1017,18 @@ def htf_signals(dbars, hbars, tf):
             last_t = last_t_prev
             open_event = False
         chop = HTF["chop"][tf] > 0 and last_t is not None and (t - last_t) < chop_len
+        if new_bar:
+            # the closed week / month changed colour but the turn never held `hold` closes live: it is found at the close
+            if not made and prev_j is not None and j - 2 >= 0 and rs[j - 1] != rs[j - 2]:
+                if chop:
+                    last_t = t
+                else:
+                    events.append(dict(day=dbars.index[k], dir=rs[j - 1], visual=hbars.index[j - 2], forming=False, late=True))
+                    last_t_prev, last_t = last_t, t
+                    chop = True            # a turn found now counts as the latest one
+            made = False
         if begin:
+            made = True
             if not chop:
                 events.append(dict(day=dbars.index[k], dir=rsN, visual=hbars.index[j - 1], forming=True))
                 last_t_prev, last_t = last_t, t
