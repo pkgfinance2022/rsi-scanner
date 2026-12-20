@@ -142,7 +142,7 @@ PINK_NAMES = list(FAST_WATCH) + ["DXY"]         # the TradingView watchlist plus
 DIV = dict(ext=35.0, look=40, gap=8, major=100)
 # Weekly / monthly EMA20 colour changes and TIRING, same rules as the W / M marks of rsi_ema_heavy_v1.pine (EMA view 32). The forming week / month is
 # rebuilt from each daily close. HTF["slope"] = the value of "EMA rising / falling = compared with this many bars ago" on your chart.
-HTF = dict(slope=1, hold=2, chop={"W": 4, "M": 3}, tire_look=20, tire_quiet=5, days=3)
+HTF = dict(tiring=False, slope=1, hold=2, chop={"W": 4, "M": 3}, tire_look=20, tire_quiet=5, days=3)
 PINK_LOOKBACK = 3                               # closed daily candles checked (dedupe prevents repeats)
 PINK_HOUR, PINK_TZ = 20, "Europe/Amsterdam"      # ONE summary a day: sent by the first run at/after this local time
 DIGEST_HOUR_UTC = 6                 # daily "what's active" summary is sent by the first run at/after this UTC hour
@@ -1135,7 +1135,7 @@ def pink_scan(args):
                     key, bar_iso = f"{name}|{tf}|{base}|H", ev["day"].isoformat()
                     if args.demo or state.get(key) != bar_iso:
                         found.append((key, bar_iso, name, kind, ev["day"], ev["visual"]))
-                for tr in tir:
+                for tr in (tir if HTF.get("tiring") else []):      # weekly / monthly TIRING marks are switched off (too noisy)
                     if not args.demo and not tr["last"]:
                         continue
                     kind = "tire_up" if tr["td"] == 1 else "tire_dn"
