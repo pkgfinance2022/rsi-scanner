@@ -989,6 +989,7 @@ def htf_signals(dbars, hbars, tf):
     closes = dbars["Close"].values
     forming_from = hidx[-1] + span
     events, run, prevflip, prev_j = [], 0, False, None
+    range_flag = False
     last_t = last_t_prev = None
     open_event = False
     dir_l, since_l, since_prev, since_bar = 0, None, None, None
@@ -1022,7 +1023,7 @@ def htf_signals(dbars, hbars, tf):
                 open_event = True
             else:
                 last_t = t
-            in_range = chop
+            range_flag = chop
         # colour now and since when (the forming week / month counts)
         dN = 1 if rsN == 1 else -1
         if dN != dir_l:
@@ -1033,8 +1034,7 @@ def htf_signals(dbars, hbars, tf):
                     since_prev, since_l, since_bar = since_l, hbars.index[j - 1], j
             dir_l = dN
         prevflip, prev_j = flip, j
-    in_range_now = last_t is not None and (didx[-1] - last_t) < chop_len and bool(events) is not None
-    state = dict(dir=dir_l, since=since_l, forming=prevflip)
+    state = dict(dir=dir_l, since=since_l, forming=prevflip, range=bool(range_flag and last_t is not None and (didx[-1] - last_t) < chop_len))
     # TIRING on the closed weekly / monthly bars
     hd = indicators(hbars)
     look, quiet = HTF["tire_look"], HTF["tire_quiet"]
@@ -1050,6 +1050,26 @@ def htf_signals(dbars, hbars, tf):
     return events, state, tir
 
 
+def htf_table(rows):
+    """Current weekly / monthly EMA20 colour per instrument, like the two corner lines of the daily chart."""
+    out = [f"{'Ticker':<10}{'Weekly':<15}{'Monthly':<15}"]
+    for name in PINK_NAMES:
+        if name not in rows:
+            continue
+        cells = []
+        for tf in ("W", "M"):
+            st = rows[name].get(tf)
+            if not st:
+                cells.append("-".ljust(15))
+                continue
+            since = f"{st['since']:%d %b %y}" if st["since"] is not None else "earlier"
+            flag = "*" if st["forming"] else ("~" if st["range"] else "")
+            cells.append(f"{'▲' if st['dir'] == 1 else '▼'} {since}{flag}".ljust(15))
+        out.append(f"{DIGEST_ALIAS.get(name, name):<10}{cells[0]}{cells[1]}")
+    legend = "<i>▲ green (rising), ▼ orange (falling), with the candle where the line turned. * just turned, confirmed at the close. ~ range, flipping.</i>"
+    return "📈 <b>Weekly / monthly EMA20 line, as on your daily chart</b>\n<pre>" + html.escape("\n".join(out)) + "</pre>\n" + legend
+
+
 def pink_line(name, kind, bar_time, price, tf="D"):
     if kind.startswith(("turn_", "tire_")):
         word = "weekly" if tf == "W" else "monthly"
@@ -1058,6 +1078,10 @@ def pink_line(name, kind, bar_time, price, tf="D"):
                     else "still falling, but the RSI is over its MA and there has been no new low for a while")
             return f"🟣 {name} {tf}~ | the {word} line is TIRING ({what}). Since the {word} candle of {bar_time:%d %b %Y}. Often comes before a colour change."
         up = kind.startswith("turn_green")
+        if kind.endswith("_confirmed"):
+            return f"✅ {name} {tf}{'▲' if up else '▼'} confirmed | the {word} closed with the {word} EMA20 line {'GREEN (rising)' if up else 'ORANGE (falling)'}. The turn first seen {bar_time:%d %b %Y} stands."
+        if kind.endswith("_cancelled"):
+            return f"↩️ {name} {tf}{'▲' if up else '▼'} cancelled | the {word} line turned back before the {'week' if tf == 'W' else 'month'} closed. Ignore the earlier {tf}{'▲' if up else '▼'} alert (seen {bar_time:%d %b %Y})."
         status = "Not confirmed until the {} closes.".format("week" if tf == "W" else "month") if kind.endswith("forming") else "Confirmed at the close."
         return (f"{'🟢' if up else '🟠'} {name} {tf}{'▲' if up else '▼'} | the {word} EMA20 line is turning {'GREEN (rising)' if up else 'ORANGE (falling)'}. "
                 f"Seen {bar_time:%d %b %Y}; on the {word} chart the line bends from the candle of {price:%d %b %Y}. {status}")
@@ -1084,7 +1108,7 @@ def pink_scan(args):
     if daily and (local.hour < PINK_HOUR or state.get("_pink_date") == today):
         print(f"pink summary: {'already done today' if state.get('_pink_date') == today else f'waiting for {PINK_HOUR}:00 {PINK_TZ}'}")
         return
-    found, loaded = [], 0
+    found, loaded, htf_rows = [], 0, {}
     for name in names:
         sym = TICKERS_CFG.get(name)
         if not sym:
@@ -1126,7 +1150,19 @@ def pink_scan(args):
                 if dbars is None or hb is None or len(hb) < 60:
                     continue
                 evs, st, tir = htf_signals(dbars, hb, tf)
+                htf_rows.setdefault(name, {})[tf] = st
                 cut = dbars.index[-1] - pd.Timedelta(days=HTF["days"])
+                if not args.demo:
+                    for pk, pv in list(state.get("_htf_pending", {}).items()):      # earlier "turning" alerts: confirmed at the close, or cancelled
+                        if pv["name"] != name or pv["tf"] != tf:
+                            continue
+                        match = next((e for e in evs if e["day"].isoformat() == pv["day"]), None)
+                        base = "turn_green" if pv["dir"] == 1 else "turn_orange"
+                        day = pd.Timestamp(pv["day"])
+                        if match is None:
+                            found.append((f"{name}|{tf}|{base}_x|H", pv["day"], name, base + "_cancelled", day, day))
+                        elif not match["forming"]:
+                            found.append((f"{name}|{tf}|{base}_c|H", pv["day"], name, base + "_confirmed", day, day))
                 for ev in evs:
                     if not args.demo and ev["day"] < cut:
                         continue
@@ -1163,9 +1199,19 @@ def pink_scan(args):
             send_telegram(msg)
             for key, bar_iso, name, kind, _, price in found:
                 state[key] = bar_iso
+                if kind.startswith("turn_") and kind.endswith("_forming"):
+                    state.setdefault("_htf_pending", {})[f"{name}|{key.split('|')[1]}|{bar_iso}"] = dict(
+                        name=name, tf=key.split("|")[1], day=bar_iso, dir=1 if kind.startswith("turn_green") else 0)
+                elif kind.endswith(("_confirmed", "_cancelled")):
+                    state.get("_htf_pending", {}).pop(f"{name}|{key.split('|')[1]}|{bar_iso}", None)
                 append_log(dict(sent_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"), ticker=name, timeframe=key.split("|")[1],
                                 side="short" if kind in ("heavy", "top", "orange", "tire_up") or kind.startswith("turn_orange") else "long",
                                 event={"bottom": "DIV", "top": "DIV", "green": "COL", "orange": "COL"}.get(kind.split("_forming")[0], "HTF" if kind.startswith(("turn_", "tire_")) else "P"), bar_time_utc=bar_iso, price="" if kind.startswith(("turn_", "tire_")) else fmt(price)))
+    if htf_rows and not args.demo:
+        table = htf_table(htf_rows)
+        print(table)
+        if not args.dry_run:
+            send_telegram(table, as_html=True)
     if daily and loaded >= 0.8 * len(names):      # if Yahoo failed for many instruments, try again next hour
         state["_pink_date"] = today
     if not args.dry_run:
