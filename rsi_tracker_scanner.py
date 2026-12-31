@@ -145,8 +145,9 @@ DIV = dict(ext=35.0, look=40, gap=8, major=100)
 HTF = dict(tiring=False, slope=1, hold=2, chop={"W": 4, "M": 3}, tire_look=20, tire_quiet=5, days=3)
 PINK_LOOKBACK = 3                               # closed daily candles checked (dedupe prevents repeats)
 # The top-down plan table (Monthly and Weekly price + RSI), sent with the daily summary and pinned in the chat.
-PLAN_NAMES = ["NAS100", "SPX", "DJ30", "GER40", "UK100", "NL25", "JPN225", "AUS200", "XAUUSD", "SILVER", "USOIL",
+PLAN_NAMES = ["NAS100", "SPX", "DJ30", "RUSSELL2000", "GER40", "UK100", "NL25", "JPN225", "AUS200", "XAUUSD", "SILVER", "USOIL",
               "EURUSD", "GBPUSD", "BTCUSD", "ETHUSD"]
+PLAN_SHORT = {"RUSSELL2000": "RTY"}
 PLAN_PIVOT = 2                                  # a swing high / low = the highest / lowest of this many candles on each side
 PINK_HOUR, PINK_TZ = 20, "Europe/Amsterdam"      # ONE summary a day: sent by the first run at/after this local time
 DIGEST_HOUR_UTC = 6                 # daily "what's active" summary is sent by the first run at/after this UTC hour
@@ -1108,10 +1109,10 @@ def plan_table(rows, day):
     for name in PLAN_NAMES:
         r = rows.get(name, {})
         if "M" not in r or "W" not in r:
-            out.append(f"{name:<8}no data")
+            out.append(f"{PLAN_SHORT.get(name, name):<8}no data")
             continue
         m, w = r["M"], r["W"]
-        out.append(f"{name:<8}{arrow[m[0]]} {arrow[m[1]]}   {arrow[w[0]]} {arrow[w[1]]}   {plan_say(m, w)}")
+        out.append(f"{PLAN_SHORT.get(name, name):<8}{arrow[m[0]]} {arrow[m[1]]}   {arrow[w[0]]} {arrow[w[1]]}   {plan_say(m, w)}")
     legend = ("<i>P = price: ▲ higher highs and lows, ▼ lower highs and lows, – not clear. R = RSI ▲ above / ▼ below its MA. "
               "The running month and week are included. BUY / SELL only when all four agree. This is your filter, not a signal.</i>")
     return f"📌 <b>Check before any trade, {day}</b>\n<pre>" + html.escape("\n".join(out)) + "</pre>\n" + legend
