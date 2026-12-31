@@ -144,6 +144,10 @@ DIV = dict(ext=35.0, look=40, gap=8, major=100)
 # rebuilt from each daily close. HTF["slope"] = the value of "EMA rising / falling = compared with this many bars ago" on your chart.
 HTF = dict(tiring=False, slope=1, hold=2, chop={"W": 4, "M": 3}, tire_look=20, tire_quiet=5, days=3)
 PINK_LOOKBACK = 3                               # closed daily candles checked (dedupe prevents repeats)
+# The top-down plan table (Monthly and Weekly price + RSI), sent with the daily summary and pinned in the chat.
+PLAN_NAMES = ["NAS100", "SPX", "DJ30", "GER40", "UK100", "NL25", "JPN225", "AUS200", "XAUUSD", "SILVER", "USOIL",
+              "EURUSD", "GBPUSD", "BTCUSD", "ETHUSD"]
+PLAN_PIVOT = 2                                  # a swing high / low = the highest / lowest of this many candles on each side
 PINK_HOUR, PINK_TZ = 20, "Europe/Amsterdam"      # ONE summary a day: sent by the first run at/after this local time
 DIGEST_HOUR_UTC = 6                 # daily "what's active" summary is sent by the first run at/after this UTC hour
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -508,7 +512,11 @@ def send_telegram(text, as_html=False):
         fields["parse_mode"] = "HTML"
     data = urllib.parse.urlencode(fields).encode()
     with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=20) as r:
-        r.read()
+        body = r.read()
+    try:
+        return json.loads(body)["result"]["message_id"]
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 def load_state():
@@ -1062,6 +1070,67 @@ def htf_signals(dbars, hbars, tf):
     return events, state, tir
 
 
+def plan_read(dbars, hbars, tf):
+    """(price reading, RSI side) on the weekly / monthly chart, the forming candle included.
+    price: 1 = higher highs and higher lows, -1 = lower highs and lower lows, 0 = sideways / not clear. A close through the last
+    swing high (with a higher low) also counts as up, and the mirror as down. RSI: 1 = above its 14 MA, -1 = below."""
+    span = pd.Timedelta(days=7) if tf == "W" else pd.DateOffset(months=1)
+    o = hbars[["High", "Low", "Close"]].reset_index(drop=True)
+    forming = dbars[pd.DatetimeIndex(dbars.index).tz_convert("UTC") >= pd.DatetimeIndex(hbars.index).tz_convert("UTC")[-1] + span]
+    if len(forming):
+        o.loc[len(o)] = [forming["High"].max(), forming["Low"].min(), forming["Close"].iloc[-1]]
+    close = o["Close"]
+    change = close.diff()
+    rsi = 100 - 100 / (1 + rma(change.clip(lower=0), 14) / rma(-change.clip(upper=0), 14))
+    side = 1 if rsi.iloc[-1] > rsi.rolling(14).mean().iloc[-1] else -1
+    h, l, k = hbars["High"].values, hbars["Low"].values, PLAN_PIVOT
+    highs = [h[i] for i in range(k, len(h) - k) if h[i] == h[i - k:i + k + 1].max()]
+    lows = [l[i] for i in range(k, len(l) - k) if l[i] == l[i - k:i + k + 1].min()]
+    if len(highs) < 2 or len(lows) < 2:
+        return 0, side
+    c, (h1, h2), (l1, l2) = close.iloc[-1], highs[-2:], lows[-2:]
+    up = (h2 > h1 and l2 > l1 and c > l2) or (c > h2 and l2 > l1)
+    down = (h2 < h1 and l2 < l1 and c < h2) or (c < l2 and h2 < h1)
+    return (1 if up and not down else -1 if down and not up else 0), side
+
+
+def plan_say(m, w):
+    if m == (1, 1) and w == (1, 1):
+        return "BUY"
+    if m == (-1, -1) and w == (-1, -1):
+        return "SELL"
+    return "NO"
+
+
+def plan_table(rows, day):
+    arrow = {1: "▲", -1: "▼", 0: "–"}
+    out = [f"{'':<8}{'1M':<6}{'1W':<6}", f"{'Market':<8}{'P R':<6}{'P R':<6}Trade"]
+    for name in PLAN_NAMES:
+        r = rows.get(name, {})
+        if "M" not in r or "W" not in r:
+            out.append(f"{name:<8}no data")
+            continue
+        m, w = r["M"], r["W"]
+        out.append(f"{name:<8}{arrow[m[0]]} {arrow[m[1]]}   {arrow[w[0]]} {arrow[w[1]]}   {plan_say(m, w)}")
+    legend = ("<i>P = price: ▲ higher highs and lows, ▼ lower highs and lows, – not clear. R = RSI ▲ above / ▼ below its MA. "
+              "The running month and week are included. BUY / SELL only when all four agree. This is your filter, not a signal.</i>")
+    return f"📌 <b>Check before any trade, {day}</b>\n<pre>" + html.escape("\n".join(out)) + "</pre>\n" + legend
+
+
+def pin_message(state, message_id):
+    """Keep only the newest plan table pinned. A failed pin never stops the run."""
+    token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    for method, mid in (("unpinChatMessage", state.get("_plan_pin")), ("pinChatMessage", message_id)):
+        if not mid:
+            continue
+        data = urllib.parse.urlencode({"chat_id": chat, "message_id": mid, "disable_notification": "true"}).encode()
+        try:
+            urllib.request.urlopen(f"https://api.telegram.org/bot{token}/{method}", data=data, timeout=20).read()
+        except Exception as e:
+            print(f"{method} failed: {type(e).__name__}")
+    state["_plan_pin"] = message_id
+
+
 def htf_table(rows):
     """Current weekly / monthly EMA20 colour per instrument, like the two corner lines of the daily chart."""
     out = [f"{'Ticker':<10}{'Weekly':<15}{'Monthly':<15}"]
@@ -1120,7 +1189,7 @@ def pink_scan(args):
     if daily and (local.hour < PINK_HOUR or state.get("_pink_date") == today):
         print(f"pink summary: {'already done today' if state.get('_pink_date') == today else f'waiting for {PINK_HOUR}:00 {PINK_TZ}'}")
         return
-    found, loaded, htf_rows = [], 0, {}
+    found, loaded, htf_rows, plan_rows = [], 0, {}, {}
     for name in names:
         sym = TICKERS_CFG.get(name)
         if not sym:
@@ -1161,6 +1230,8 @@ def pink_scan(args):
                 hb = load_bars(sym, name, "W") if tf == "W" else load_month_bars(sym)
                 if dbars is None or hb is None or len(hb) < 60:
                     continue
+                if name in PLAN_NAMES:
+                    plan_rows.setdefault(name, {})[tf] = plan_read(dbars, hb, tf)
                 evs, st, tir = htf_signals(dbars, hb, tf)
                 htf_rows.setdefault(name, {})[tf] = st
                 cut = dbars.index[-1] - pd.Timedelta(days=HTF["days"])
@@ -1224,6 +1295,11 @@ def pink_scan(args):
         print(table)
         if not args.dry_run:
             send_telegram(table, as_html=True)
+    if plan_rows and not args.demo:           # last, so it is the newest message in the chat
+        plan = plan_table(plan_rows, f"{local:%a %d %b}")
+        print(plan)
+        if not args.dry_run:
+            pin_message(state, send_telegram(plan, as_html=True))
     if daily and loaded >= 0.8 * len(names):      # if Yahoo failed for many instruments, try again next hour
         state["_pink_date"] = today
     if not args.dry_run:
